@@ -32,9 +32,10 @@ confinement: strict
 
 apps:
   lxd-indicator:
-    # Run the bundled Ubuntu Python explicitly. Its stdlib is found relative
-    # to the binary ($SNAP/usr/lib/python3.14), so the GNOME runtime's
-    # partial Python (no _ssl) is never picked up.
+    # Run the bundled Ubuntu Python explicitly: the GNOME runtime ships
+    # Python 3.14's libraries and PyGObject but no interpreter binary. The
+    # desktop launcher adds the runtime's stdlib and dist-packages to
+    # PYTHONPATH, after the snap's own entries below.
     command: usr/bin/python3 $SNAP/bin/lxd-indicator.py
     # The gnome extension provides the desktop launcher (GTK, GdkPixbuf
     # loaders, GSettings schemas, themes) and the desktop/x11/wayland/opengl/
@@ -66,6 +67,10 @@ parts:
     # Python (same 3.14 ABI as the staged interpreter) instead.
     plugin: nil
     source: .
+    # Keep out a python3-gi that another package pulls in (see below).
+    prime:
+      - -usr/lib/python3/dist-packages/gi
+      - -usr/lib/python3/dist-packages/pygtkcompat
     build-packages:
       - python3-pip
       # Don't count on PyPI having prebuilt wheels for every architecture
@@ -95,7 +100,10 @@ parts:
       - libssl3t64
       - libexpat1
       - libffi8
-      - python3-gi
+      # Not python3-gi: the core26 gnome extension deletes every library the
+      # GNOME SDK also ships, PyGObject's _gi module included, so a bundled
+      # gi package would load the runtime's (newer) _gi and break. Use the
+      # runtime's PyGObject instead.
       - python3-yaml
       - gir1.2-ayatanaappindicator3-0.1
       - libayatana-appindicator3-1
