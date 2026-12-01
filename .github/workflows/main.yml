@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   black:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
     - name: Checkout code
       uses: actions/checkout@v6
@@ -23,7 +23,7 @@ jobs:
         version: "~= 26.0"
 
   unit-tests:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
     - name: Checkout code
       uses: actions/checkout@v6
@@ -31,8 +31,8 @@ jobs:
     - name: Set up Python
       uses: actions/setup-python@v6
       with:
-        # The Python the snap ships (core24).
-        python-version: '3.12'
+        # The Python the snap ships (core26).
+        python-version: '3.14'
 
     - name: Install dependencies
       run: pip install -r tests/requirements.txt
@@ -41,7 +41,7 @@ jobs:
       run: python -m unittest discover -s tests -v
 
   build-and-test-snap:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
     - name: Checkout code
       uses: actions/checkout@v6
@@ -65,9 +65,9 @@ jobs:
     - name: Pre-install build dependencies with retries
       run: |
         # snapcraft runs unprivileged in destructive mode, so every build snap the
-        # gnome extension needs (including mesa-2404 for its gpu-2404 part) must
+        # gnome extension needs (including mesa-2604 for its gpu-2604 part) must
         # be installed up front with sudo.
-        for snap in core24 gtk-common-themes gnome-46-2404-sdk gnome-46-2404 mesa-2404; do
+        for snap in core26 gtk-common-themes gnome-core26-sdk gnome-core26 mesa-2604; do
           echo "--- Installing $snap ---"
           for i in 1 2 3; do
             if sudo snap install "$snap"; then
@@ -92,6 +92,17 @@ jobs:
         echo "Installing: $pkgs"
         sudo apt-get update
         sudo apt-get install -y --no-install-recommends gcc git make $pkgs
+        # The 26.04 runner's apt fetches only the amd64v3 package indexes.
+        # snapcraft reads the host's apt lists for stage-packages with its
+        # own, older apt, which knows no architecture variants and so finds
+        # no packages. Once the build packages are in (from the amd64v3
+        # indexes, as the rest of the system is), pin the Ubuntu sources to
+        # plain amd64 indexes and refresh the lists for snapcraft.
+        src=/etc/apt/sources.list.d/ubuntu.sources
+        if [ "$(dpkg --print-architecture)" = amd64 ] && ! grep -q '^Architectures:' "$src"; then
+          sudo sed -i '/^URIs:/a Architectures: amd64' "$src"
+          sudo apt-get update
+        fi
 
     - name: Build the snap
       # Build in destructive mode and print logs on failure.
@@ -104,8 +115,8 @@ jobs:
         sleep 10 # Give snapd time to process the new snap's interfaces
         sudo snap connect lxd-indicator:lxd lxd
         sudo snap connect lxd-indicator:lxc-config
-        sudo snap connect lxd-indicator:gnome-46-2404 gnome-46-2404 || true
-        sudo snap connect lxd-indicator:gpu-2404 mesa-2404 || true
+        sudo snap connect lxd-indicator:gnome-core26 gnome-core26 || true
+        sudo snap connect lxd-indicator:gpu-2604 mesa-2604 || true
         snap connections lxd-indicator
         ls -l /snap/lxd-indicator/current/usr/bin/python3* || true
         ls /snap/lxd-indicator/current/lib/python3/site-packages || true

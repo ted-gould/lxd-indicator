@@ -3,7 +3,7 @@
 ## Project
 
 `lxd-indicator.py` is a GTK tray indicator for LXD, packaged as a snap
-(`snap/snapcraft.yaml`, core24 / Python 3.12). Unit tests live in `tests/`.
+(`snap/snapcraft.yaml`, core26 / Python 3.14). Unit tests live in `tests/`.
 
 ## Formatting: black
 

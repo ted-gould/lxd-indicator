@@ -1,3 +1,5 @@
 [tool.black]
-# The Python the snap ships (core24).
+# The snap ships Python 3.14 (core26), but keep the code parseable by older
+# Pythons: a py314 target rewrites `except (A, B):` as `except A, B:`, which
+# only 3.14 accepts.
 target-version = ["py312"]
