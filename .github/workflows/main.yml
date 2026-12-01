@@ -83,6 +83,16 @@ jobs:
           done
         done
 
+    - name: Pre-install build packages
+      # snapcraft runs unprivileged in destructive mode and can't apt-get
+      # install, so install the parts' build-packages (plus the build tools
+      # snapcraft always adds) up front, straight from snapcraft.yaml.
+      run: |
+        pkgs=$(yq '.parts[]."build-packages"[]' snap/snapcraft.yaml)
+        echo "Installing: $pkgs"
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends gcc git make $pkgs
+
     - name: Build the snap
       # Build in destructive mode and print logs on failure.
       run: |
