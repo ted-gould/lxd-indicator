@@ -88,19 +88,21 @@ jobs:
       # install, so install the parts' build-packages (plus the build tools
       # snapcraft always adds) up front, straight from snapcraft.yaml.
       run: |
-        # The 26.04 runner's apt fetches only the amd64v3 package indexes.
-        # snapcraft reads the host's apt lists for stage-packages with its
-        # own, older apt, which knows no architecture variants and so finds
-        # no packages. Pin the Ubuntu sources to plain amd64 indexes.
-        src=/etc/apt/sources.list.d/ubuntu.sources
-        if [ "$(dpkg --print-architecture)" = amd64 ] && ! grep -q '^Architectures:' "$src"; then
-          sudo sed -i '/^URIs:/a Architectures: amd64' "$src"
-        fi
-        cat "$src"
         pkgs=$(yq '.parts[]."build-packages"[]' snap/snapcraft.yaml)
         echo "Installing: $pkgs"
         sudo apt-get update
         sudo apt-get install -y --no-install-recommends gcc git make $pkgs
+        # The 26.04 runner's apt fetches only the amd64v3 package indexes.
+        # snapcraft reads the host's apt lists for stage-packages with its
+        # own, older apt, which knows no architecture variants and so finds
+        # no packages. Once the build packages are in (from the amd64v3
+        # indexes, as the rest of the system is), pin the Ubuntu sources to
+        # plain amd64 indexes and refresh the lists for snapcraft.
+        src=/etc/apt/sources.list.d/ubuntu.sources
+        if [ "$(dpkg --print-architecture)" = amd64 ] && ! grep -q '^Architectures:' "$src"; then
+          sudo sed -i '/^URIs:/a Architectures: amd64' "$src"
+          sudo apt-get update
+        fi
 
     - name: Build the snap
       # Build in destructive mode and print logs on failure.
