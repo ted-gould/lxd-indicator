@@ -68,11 +68,18 @@ parts:
     source: .
     build-packages:
       - python3-pip
-      # cffi (needed by cryptography) has no armhf wheel, so pip builds it
-      # from source there: it needs the Python and libffi headers.
+      # Don't count on PyPI having prebuilt wheels for every architecture
+      # (cffi has none for armhf, for one): have what's needed to build the
+      # compiled dependencies from source. cffi needs the Python and libffi
+      # headers; cryptography (and its maturin build backend) need Rust and
+      # the OpenSSL headers. cryptography needs a newer Rust than noble's
+      # default rustc, so use a versioned toolchain from noble-updates.
       - python3-dev
       - libffi-dev
+      - libssl-dev
       - pkg-config
+      - rustc-1.91
+      - cargo-1.91
       # The panel icon's theme: hicolor's index.theme, and the cache tool.
       - hicolor-icon-theme
       - gtk-update-icon-cache
@@ -98,9 +105,10 @@ parts:
       - libvte-2.91-0
     override-build: |
       # The gnome extension points PYTHONPATH/LD_LIBRARY_PATH at the SDK and
-      # puts the SDK's tools first on PATH; keep them all out of pip, so a
-      # source build (cffi on armhf) uses the host compiler and pkg-config.
-      env -u PYTHONPATH -u LD_LIBRARY_PATH PATH=/usr/sbin:/usr/bin:/sbin:/bin \
+      # puts the SDK's tools first on PATH; keep them all out of pip, so
+      # source builds use the host compiler, pkg-config and Rust toolchain.
+      env -u PYTHONPATH -u LD_LIBRARY_PATH \
+        PATH=/usr/lib/rust-1.91/bin:/usr/sbin:/usr/bin:/sbin:/bin \
         /usr/bin/python3 -m pip install --no-cache-dir --break-system-packages \
         --target "$CRAFT_PART_INSTALL/lib/python3/site-packages" \
         'pylxd>=2.4.2,<3'
