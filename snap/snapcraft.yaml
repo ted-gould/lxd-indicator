@@ -68,6 +68,11 @@ parts:
     source: .
     build-packages:
       - python3-pip
+      # cffi (needed by cryptography) has no armhf wheel, so pip builds it
+      # from source there: it needs the Python and libffi headers.
+      - python3-dev
+      - libffi-dev
+      - pkg-config
       # The panel icon's theme: hicolor's index.theme, and the cache tool.
       - hicolor-icon-theme
       - gtk-update-icon-cache
@@ -92,9 +97,11 @@ parts:
       - gir1.2-vte-2.91
       - libvte-2.91-0
     override-build: |
-      # The gnome extension points PYTHONPATH/LD_LIBRARY_PATH at the SDK; keep
-      # them out of the host interpreter running pip.
-      env -u PYTHONPATH -u LD_LIBRARY_PATH /usr/bin/python3 -m pip install --no-cache-dir --break-system-packages \
+      # The gnome extension points PYTHONPATH/LD_LIBRARY_PATH at the SDK and
+      # puts the SDK's tools first on PATH; keep them all out of pip, so a
+      # source build (cffi on armhf) uses the host compiler and pkg-config.
+      env -u PYTHONPATH -u LD_LIBRARY_PATH PATH=/usr/sbin:/usr/bin:/sbin:/bin \
+        /usr/bin/python3 -m pip install --no-cache-dir --break-system-packages \
         --target "$CRAFT_PART_INSTALL/lib/python3/site-packages" \
         'pylxd>=2.4.2,<3'
       # Fail here, with context, rather than at pack time if Python is missing.
