@@ -159,6 +159,8 @@ jobs:
         test $result -eq 0
         # The Terminal menu items need VTE to load inside the snap.
         grep -q 'Terminal support enabled' app.log
+        # The Console menu items need spice-gtk to load inside the snap.
+        grep -q 'Console support enabled' app.log
 
     - name: Upload snap artifact
       uses: actions/upload-artifact@v6
