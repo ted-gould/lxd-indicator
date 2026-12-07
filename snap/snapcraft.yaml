@@ -1,6 +1,6 @@
 name: lxd-indicator
 base: core26
-version: '0.2'
+version: '0.3'
 title: LXD Indicator
 summary: LXD instance status indicator
 license: GPL-3.0-only
