@@ -8,9 +8,11 @@ import json
 import os
 import shutil
 import signal
+import socket
 import ssl
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from urllib.parse import quote, urlparse
@@ -26,7 +28,7 @@ except (ValueError, ImportError):
     gi.require_version("AppIndicator3", "0.1")
     from gi.repository import AppIndicator3
 gi.require_version("Gdk", "3.0")
-from gi.repository import Gdk, Gio, GLib, Gtk
+from gi.repository import Gdk, Gio, GLib, GObject, Gtk
 
 try:
     # The terminal widget behind GNOME Terminal; optional, for "Terminal".
@@ -34,6 +36,14 @@ try:
     from gi.repository import Vte
 except (ValueError, ImportError):
     Vte = None
+
+try:
+    # SPICE client widgets (spice-gtk); optional, for a VM's "Console".
+    gi.require_version("SpiceClientGLib", "2.0")
+    gi.require_version("SpiceClientGtk", "3.0")
+    from gi.repository import SpiceClientGLib, SpiceClientGtk
+except (ValueError, ImportError):
+    SpiceClientGLib = SpiceClientGtk = None
 
 import requests.certs
 import yaml
@@ -120,6 +130,12 @@ TERMINAL_COMMAND = [
 TERMINAL_TERM = "xterm-256color"  # what VTE emulates
 TERMINAL_SCROLLBACK = 10000  # lines
 SIGHUP = int(signal.SIGHUP)
+
+# "Console" shows a virtual machine's screen: LXD exports it over SPICE, as
+# `lxc console --type=vga` uses it. Containers have no screen.
+VM_TYPE = "virtual-machine"
+CONSOLE_EXTENSION = "console_vga_type"  # LXD API extension for VGA consoles
+CONSOLE_BUFFER = 65536  # bytes read at a time from a SPICE connection
 
 # Freedesktop icon names for instance states; others (transitional or
 # unknown) get ICON_PENDING.
@@ -294,6 +310,7 @@ def _instance_dicts(remote, client):
             "remote": remote,
             "name": item.name,
             "status": item.status.lower(),
+            "type": getattr(item, "type", None) or "container",
         }
         for item in client.instances.all()
     ]
@@ -568,6 +585,20 @@ class _ExecWebsocket(WebSocketClient):
         self._on_closed()
 
 
+def _operation_websockets(client, response):
+    """Returns (operation id, {fd: websocket resource}) for a websocket operation.
+
+    response is LXD's answer to a request that started one (exec, console);
+    each resource is the websocket path with that fd's secret.
+    """
+    body = response.json()
+    fds = body["metadata"]["metadata"]["fds"]
+    operation_id = body["operation"].split("/")[-1].split("?")[0]
+    endpoint = client.api.operations[operation_id].websocket._api_endpoint
+    path = urlparse(endpoint).path
+    return operation_id, {fd: f"{path}?secret={secret}" for fd, secret in fds.items()}
+
+
 def _close_quietly(ws):
     if ws is not None:
         try:
@@ -629,17 +660,14 @@ class TerminalSession:
                 "height": rows,
             }
         )
-        body = response.json()
-        fds = body["metadata"]["metadata"]["fds"]
-        self.operation_id = body["operation"].split("/")[-1].split("?")[0]
-        path = urlparse(api.operations[self.operation_id].websocket._api_endpoint).path
+        self.operation_id, resources = _operation_websockets(self.client, response)
         url = self.client.websocket_url
         ssl_options, pinned = _websocket_security(self.client)
 
         def connect(fd, on_message, on_closed):
             ws = self.websocket_factory(
                 url,
-                f"{path}?secret={fds[fd]}",
+                resources[fd],
                 on_message,
                 on_closed,
                 ssl_options,
@@ -901,6 +929,280 @@ class TerminalWindow:
             self._on_destroy_callback(self)
 
 
+def _shut_down_socket(sock):
+    """Wakes up anything blocked on sock: it reads end-of-file from then on."""
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:  # not connected any more
+        pass
+
+
+class ConsoleProxy:
+    """A virtual machine's screen, like `lxc console --type=vga <instance>`.
+
+    LXD hands out the VM's SPICE server through a console operation: each
+    connection to its data websocket is a new connection to the SPICE
+    server, and SPICE opens one per channel (display, inputs, cursor...).
+    The proxy listens on a unix socket of its own, at uri, and connects each
+    connection made there to a new data websocket. LXD ends the operation,
+    hanging up the control websocket, once any of those connections ends;
+    on_exit() is then called, once, on a websocket thread.
+    """
+
+    def __init__(
+        self, client, instance_name, on_exit, websocket_factory=_ExecWebsocket
+    ):
+        self.client = client
+        self.instance_name = instance_name
+        self.on_exit = on_exit
+        self.websocket_factory = websocket_factory
+        self.socket_path = None
+        self._directory = None
+        self._listener = None
+        self._control = None
+        self._data_resource = None
+        self._connections = {}  # local socket -> its data websocket, or None
+        self._closing = False
+        self._exited = False
+        self._lock = threading.Lock()
+
+    @property
+    def uri(self):
+        """Where a SPICE client connects to the console."""
+        return f"spice+unix://{self.socket_path}"
+
+    def start(self):
+        """Asks LXD for the console and starts listening. Blocks; raises on failure."""
+        if not self.client.has_api_extension(CONSOLE_EXTENSION):
+            raise RuntimeError("the LXD server doesn't support VGA consoles")
+        response = self.client.api.instances[self.instance_name]["console"].post(
+            json={"type": "vga"}
+        )
+        _operation_id, resources = _operation_websockets(self.client, response)
+        self._data_resource = resources["0"]
+        try:
+            # Private to this user: whoever connects gets the VM's screen.
+            self._directory = tempfile.mkdtemp(prefix="lxd-console-")
+            self.socket_path = os.path.join(self._directory, "spice.sock")
+            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            listener.bind(self.socket_path)
+            listener.listen(16)
+            self._listener = listener
+            control = self._connect(
+                resources["control"], lambda _message: None, self._on_control_closed
+            )
+        except Exception:
+            self.close()
+            raise
+        with self._lock:
+            self._control = control
+            closing = self._closing
+        if closing:  # closed while starting
+            self.close()
+            return
+        threading.Thread(target=self._accept_loop, daemon=True).start()
+
+    def close(self):
+        """Stops listening and disconnects every connection."""
+        with self._lock:
+            self._closing = True
+            listener, self._listener = self._listener, None
+            control = self._control
+            connections = list(self._connections.items())
+        if listener is not None:
+            _shut_down_socket(listener)  # wakes up accept()
+            listener.close()
+        for conn, ws in connections:
+            _shut_down_socket(conn)
+            _close_quietly(ws)
+        _close_quietly(control)
+        if self._directory is not None:
+            shutil.rmtree(self._directory, ignore_errors=True)
+
+    def _connect(self, resource, on_message, on_closed):
+        ssl_options, pinned = _websocket_security(self.client)
+        ws = self.websocket_factory(
+            self.client.websocket_url,
+            resource,
+            on_message,
+            on_closed,
+            ssl_options,
+            pinned,
+        )
+        ws.connect()
+        return ws
+
+    def _accept_loop(self):
+        while True:
+            with self._lock:
+                listener = self._listener
+            if listener is None:
+                return
+            try:
+                conn, _address = listener.accept()
+            except OSError:  # closed
+                return
+            threading.Thread(target=self._bridge, args=(conn,), daemon=True).start()
+
+    def _bridge(self, conn):
+        """Copies one SPICE connection to and from its own data websocket."""
+        with self._lock:
+            if self._closing:
+                conn.close()
+                return
+            self._connections[conn] = None
+
+        def to_local(message):
+            try:
+                conn.sendall(bytes(message.data))
+            except OSError:  # the client went away; the read below sees it
+                _shut_down_socket(conn)
+
+        ws = None
+        try:
+            ws = self._connect(
+                self._data_resource, to_local, lambda: _shut_down_socket(conn)
+            )
+            with self._lock:
+                self._connections[conn] = ws
+                closing = self._closing
+            while not closing:
+                try:
+                    data = conn.recv(CONSOLE_BUFFER)
+                except OSError:
+                    break
+                if not data:
+                    break
+                ws.send(data, binary=True)
+        except Exception as e:
+            if not self._closing:
+                print(f"Console: connection to {self.instance_name} failed: {e}")
+        finally:
+            with self._lock:
+                self._connections.pop(conn, None)
+            _close_quietly(ws)
+            conn.close()
+
+    def _on_control_closed(self):
+        with self._lock:
+            if self._exited:
+                return
+            self._exited = True
+        self.close()
+        self.on_exit()
+
+
+class ConsoleWindow:
+    """A window showing a virtual machine's screen through SPICE."""
+
+    # Channel events after which the SPICE session is over.
+    _ENDED_EVENTS = (
+        "CLOSED",
+        "ERROR_CONNECT",
+        "ERROR_TLS",
+        "ERROR_LINK",
+        "ERROR_AUTH",
+        "ERROR_IO",
+    )
+
+    def __init__(self, client, remote, instance_name, on_destroy=None):
+        self.label = _instance_label(remote, instance_name)
+        self._on_destroy_callback = on_destroy
+        self._destroyed = False
+        self.session = None
+        self.display = None
+
+        self.window = Gtk.Window(title=f"{self.label} — Console — LXD")
+        self.window.set_default_size(1024, 768)
+        self.message = Gtk.Label(label=f"Connecting to {self.label}…")
+        self.window.add(self.message)
+
+        self.proxy = ConsoleProxy(
+            client, instance_name, on_exit=lambda: GLib.idle_add(self._on_exit)
+        )
+        self.window.connect("destroy", self._on_destroy)
+        self.window.show_all()
+
+        threading.Thread(target=self._start, daemon=True).start()
+
+    def _start(self):
+        try:
+            self.proxy.start()
+        except Exception as e:
+            print(f"Console for {self.label} failed: {e}")
+            GLib.idle_add(self._show_message, f"Couldn't open the console: {e}")
+            return
+        GLib.idle_add(self._connect_spice)
+
+    def _connect_spice(self):
+        if self._destroyed:
+            return False
+        session = SpiceClientGLib.Session()
+        session.set_property("uri", self.proxy.uri)
+        # Spice sessions and channels have connect() methods of their own,
+        # which hide GObject's: signals are connected through GObject.
+        GObject.Object.connect(session, "channel-new", self._on_channel_new)
+        self.session = session
+        if not session.connect():
+            self._show_message("Couldn't connect to the console.")
+        return False
+
+    def _on_channel_new(self, session, channel):
+        if isinstance(channel, SpiceClientGLib.MainChannel):
+            GObject.Object.connect(channel, "channel-event", self._on_channel_event)
+        elif (
+            isinstance(channel, SpiceClientGLib.DisplayChannel)
+            and channel.get_property("channel-id") == 0
+            and self.display is None
+            and not self._destroyed
+        ):
+            display = SpiceClientGtk.Display.new(session, 0)
+            # Ask the guest (its spice-vdagent) to follow the window's size.
+            display.set_property("resize-guest", True)
+            display.set_property("scaling", True)
+            self.window.remove(self.window.get_child())
+            self.window.add(display)
+            display.show()
+            display.grab_focus()
+            self.display = display
+
+    def _on_channel_event(self, _channel, event):
+        ended = [getattr(SpiceClientGLib.ChannelEvent, n) for n in self._ENDED_EVENTS]
+        if event not in ended:
+            return
+        if event == SpiceClientGLib.ChannelEvent.CLOSED:
+            self._on_exit()
+        else:
+            print(f"Console for {self.label}: SPICE connection failed ({event})")
+            self._show_message("The console connection failed.")
+
+    def _show_message(self, text):
+        if self._destroyed:
+            return False
+        if self.display is not None:
+            self.window.remove(self.display)
+            self.display = None
+            self.window.add(self.message)
+        self.message.set_text(text)
+        self.message.show()
+        return False
+
+    def _on_exit(self):
+        # The console is gone: the VM stopped, or the connection dropped.
+        if not self._destroyed:
+            print(f"Console for {self.label}: connection closed")
+            self.window.destroy()
+        return False
+
+    def _on_destroy(self, _window):
+        self._destroyed = True
+        if self.session is not None:
+            self.session.disconnect()
+        threading.Thread(target=self.proxy.close, daemon=True).start()
+        if self._on_destroy_callback:
+            self._on_destroy_callback(self)
+
+
 class LXDIndicatorApp:
     def __init__(self):
         self.lxd_client = None
@@ -916,6 +1218,7 @@ class LXDIndicatorApp:
         self._known_instances = {}
         self._quiet_until = time.monotonic() + STARTUP_QUIET_PERIOD
         self._terminal_windows = set()  # open TerminalWindows, kept alive
+        self._console_windows = set()  # open ConsoleWindows, kept alive
 
         self._current_icon = None
         self._icon_normal = _normal_icon()
@@ -1186,6 +1489,11 @@ class LXDIndicatorApp:
         if self._run_action(remote, instance_name, "start"):
             GLib.idle_add(self._on_open_terminal, remote, instance_name)
 
+    def _start_then_open_console(self, remote, instance_name):
+        """Starts the VM, waits for it, then opens its console."""
+        if self._run_action(remote, instance_name, "start"):
+            GLib.idle_add(self._on_open_console, remote, instance_name)
+
     # ---- UI (GTK main thread) -------------------------------------------
 
     def _update_icon(self):
@@ -1244,25 +1552,34 @@ class LXDIndicatorApp:
                 action_item.set_sensitive(applies(status))
                 submenu.append(action_item)
             submenu.append(Gtk.SeparatorMenuItem())
-            # A stopped instance is started first; others need to be running.
-            if status == "stopped":
-                terminal = Gtk.MenuItem(label="Start & Terminal")
-                terminal.connect(
-                    "activate",
-                    self._in_background(self._start_then_open_terminal, remote, name),
+            submenu.append(
+                self._open_item(
+                    remote,
+                    name,
+                    status,
+                    "Terminal",
+                    self._on_open_terminal,
+                    self._start_then_open_terminal,
+                    None if Vte else "Needs the VTE terminal widget (gir1.2-vte-2.91)",
                 )
-            else:
-                terminal = Gtk.MenuItem(label="Terminal")
-                terminal.connect(
-                    "activate",
-                    lambda _w, r=remote, n=name: self._on_open_terminal(r, n),
+            )
+            if info["type"] == VM_TYPE:
+                submenu.append(
+                    self._open_item(
+                        remote,
+                        name,
+                        status,
+                        "Console",
+                        self._on_open_console,
+                        self._start_then_open_console,
+                        (
+                            None
+                            if SpiceClientGtk
+                            else "Needs the SPICE client widget "
+                            "(gir1.2-spiceclientgtk-3.0)"
+                        ),
+                    )
                 )
-            terminal.set_sensitive(Vte is not None and status in ("running", "stopped"))
-            if Vte is None:
-                terminal.set_tooltip_text(
-                    "Needs the VTE terminal widget (gir1.2-vte-2.91)"
-                )
-            submenu.append(terminal)
             item.set_submenu(submenu)
             self.menu.append(item)
 
@@ -1275,6 +1592,23 @@ class LXDIndicatorApp:
 
         self.menu.show_all()
         return False  # one-shot when used with GLib.idle_add
+
+    def _open_item(self, remote, name, status, label, open_, start_then_open, missing):
+        """A menu item that opens a window on the instance ("Terminal", ...).
+
+        A stopped instance is started first ("Start & Terminal"); others need
+        to be running. missing, if set, says what's needed for it to work.
+        """
+        if status == "stopped":
+            item = Gtk.MenuItem(label=f"Start & {label}")
+            item.connect("activate", self._in_background(start_then_open, remote, name))
+        else:
+            item = Gtk.MenuItem(label=label)
+            item.connect("activate", lambda _w: open_(remote, name))
+        item.set_sensitive(missing is None and status in ("running", "stopped"))
+        if missing:
+            item.set_tooltip_text(missing)
+        return item
 
     @staticmethod
     def _in_background(target, *args):
@@ -1297,6 +1631,19 @@ class LXDIndicatorApp:
             client, remote, instance_name, on_destroy=self._terminal_windows.discard
         )
         self._terminal_windows.add(window)
+
+    def _on_open_console(self, remote, instance_name):
+        client = self._client_for(remote)
+        if client is None:
+            self.notifier.action_failed(
+                remote, instance_name, "Open Console", "Not connected."
+            )
+            return
+        print(f"Opening the console of {_instance_label(remote, instance_name)}")
+        window = ConsoleWindow(
+            client, remote, instance_name, on_destroy=self._console_windows.discard
+        )
+        self._console_windows.add(window)
 
     def _on_remove(self, _widget):
         # "Remove" is the way to say "don't start me any more": logging out
@@ -1345,6 +1692,10 @@ def main():
     else:
         version = f"{Vte.get_major_version()}.{Vte.get_minor_version()}"
         print(f"Terminal support enabled (VTE {version}).")
+    if SpiceClientGtk is None:
+        print("SPICE client not available: the Console menu items are disabled.")
+    else:
+        print("Console support enabled (spice-gtk).")
     enable_autostart()
     app = LXDIndicatorApp()  # noqa: F841 -- kept alive while GTK runs
     Gtk.main()
