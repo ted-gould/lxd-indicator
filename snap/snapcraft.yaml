@@ -22,6 +22,9 @@ description: |
   Each running instance's menu has a Terminal item, which opens a shell in
   the instance (like `lxc shell <instance>`) in a terminal window.
 
+  Virtual machines also have a Console item, which shows the VM's screen
+  (like `lxc console --type=vga <instance>`) in a window.
+
   Instances on the remotes configured with `lxc remote add` are listed too,
   as `remote:name`. To let the indicator read the lxc configuration (the
   remote list and client certificate), run:
@@ -110,6 +113,11 @@ parts:
       # The terminal widget for the per-instance "Terminal" window.
       - gir1.2-vte-2.91
       - libvte-2.91-0
+      # The SPICE client widget for a virtual machine's "Console" window.
+      - gir1.2-spiceclientglib-2.0
+      - gir1.2-spiceclientgtk-3.0
+      - libspice-client-glib-2.0-8
+      - libspice-client-gtk-3.0-5
     override-build: |
       # The gnome extension points PYTHONPATH/LD_LIBRARY_PATH at the SDK and
       # puts the SDK's tools first on PATH; keep them all out of pip, so
